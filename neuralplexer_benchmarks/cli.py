@@ -518,6 +518,300 @@ def get_cached_results(conf_folder: str) -> tuple[pd.DataFrame, pd.DataFrame] | 
         return None
 
 
+def load_confbench_dataset(dataset_csv: str) -> pd.DataFrame:
+    """
+    Load and validate ConfBench dataset CSV.
+
+    Required columns:
+    - query_pdb_id, query_protein_chain, query_ligand_chain, query_pdb_conf
+    - linked_pdb_id, linked_protein_chain, linked_ligand_chain, linked_pdb_conf
+    - pocket_fident, lddt, bb_lddt
+
+    Derives linkage_id as: {query_pdb_id}_{query_protein_chain}_{linked_pdb_id}_{linked_protein_chain}
+    """
+    df = pd.read_csv(dataset_csv)
+
+    required_cols = [
+        "query_pdb_id",
+        "query_protein_chain",
+        "query_ligand_chain",
+        "query_pdb_conf",
+        "linked_pdb_id",
+        "linked_protein_chain",
+        "linked_ligand_chain",
+        "linked_pdb_conf",
+        "pocket_fident",
+        "lddt",
+        "bb_lddt",
+    ]
+
+    missing_cols = [col for col in required_cols if col not in df.columns]
+    if missing_cols:
+        raise ValueError(f"Dataset CSV is missing required columns: {missing_cols}")
+
+    # Create linkage_id
+    df["linkage_id"] = df.apply(
+        lambda row: f"{row['query_pdb_id']}_{row['query_protein_chain']}_"
+        f"{row['linked_pdb_id']}_{row['linked_protein_chain']}",
+        axis=1,
+    )
+
+    return df
+
+
+def get_confbench_structure_paths(
+    structures_folder: str, pdb_id: str, protein_chain: str, ligand_chain: str
+) -> tuple[Path, Path]:
+    """
+    Resolve paths to apo/holo structure files.
+
+    File naming convention:
+    - {pdb_id}_chain{chain}_protein.pdb
+    - {pdb_id}_chain{chain}_ligand.sdf
+    """
+    protein_pdb = Path(structures_folder) / f"{pdb_id}_chain{protein_chain}_protein.pdb"
+    ligand_sdf = Path(structures_folder) / f"{pdb_id}_chain{ligand_chain}_ligand.sdf"
+    return protein_pdb, ligand_sdf
+
+
+def compute_confbench_metrics_for_linkage(
+    linkage_row: pd.Series,
+    structures_folder: str,
+    predictions_folder: str,
+    conf_names: list[str],
+    pocket_cutoff: float,
+    use_cache: bool,
+    logger: Logger | LoggerAdapter,
+) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
+    """
+    Compute ConfBench metrics for a single linkage across multiple conformers.
+
+    Args:
+        linkage_row: Row from dataset CSV with linkage information
+        structures_folder: Path to reference structures
+        predictions_folder: Path to predictions
+        conf_names: List of conformer names to evaluate
+        pocket_cutoff: Pocket cutoff distance
+        use_cache: Whether to use cached results
+        logger: Logger instance
+
+    Returns:
+        List of (metrics_df, failures_df) tuples, one per conformer
+    """
+    from neuralplexer_benchmarks.metrics.confbench_metrics import compute_confbench_metrics
+
+    linkage_id = linkage_row["linkage_id"]
+
+    # Get structure paths
+    query_pdb, query_sdf = get_confbench_structure_paths(
+        structures_folder,
+        linkage_row["query_pdb_id"],
+        linkage_row["query_protein_chain"],
+        linkage_row["query_ligand_chain"],
+    )
+
+    apo_ref_pdb, apo_ref_sdf = get_confbench_structure_paths(
+        structures_folder,
+        linkage_row["query_pdb_id"],  # apo is the query
+        linkage_row["query_protein_chain"],
+        linkage_row["query_ligand_chain"],
+    )
+
+    holo_ref_pdb, holo_ref_sdf = get_confbench_structure_paths(
+        structures_folder,
+        linkage_row["linked_pdb_id"],  # holo is the linked
+        linkage_row["linked_protein_chain"],
+        linkage_row["linked_ligand_chain"],
+    )
+
+    # Validate structure files exist
+    for path in [query_pdb, query_sdf, apo_ref_pdb, apo_ref_sdf, holo_ref_pdb, holo_ref_sdf]:
+        if not path.is_file():
+            logger.warning(f"Structure file not found: {path}")
+            failures_df = pd.DataFrame({"linkage_id": [linkage_id], "error_msg": [f"File not found: {path}"]})
+            return [(pd.DataFrame(), failures_df)] * len(conf_names)
+
+    results: list[tuple[pd.DataFrame, pd.DataFrame]] = []
+    for conf_name in conf_names:
+        logger.info(f"Computing metrics for linkage {linkage_id} conformer {conf_name}")
+
+        # Get prediction paths
+        conf_folder = Path(predictions_folder) / linkage_id / conf_name
+        pred_pdb = conf_folder / "prot.pdb"
+        pred_sdf = conf_folder / "lig_0.sdf"
+
+        if not pred_pdb.is_file() or not pred_sdf.is_file():
+            logger.warning(f"Prediction files not found for {linkage_id} {conf_name}")
+            failures_df = pd.DataFrame(
+                {"linkage_id": [linkage_id], "error_msg": [f"Prediction files not found for {conf_name}"]}
+            )
+            results.append((pd.DataFrame(), failures_df))
+            continue
+
+        # Check cache
+        if use_cache:
+            cached_results = get_cached_results(str(conf_folder))
+            if cached_results is not None:
+                logger.info(f"Found cached results for {linkage_id} {conf_name}")
+                results.append(cached_results)
+                continue
+
+        # Compute metrics
+        output_dir = conf_folder
+        metrics_df, failures_df = compute_confbench_metrics(
+            linkage_id=linkage_id,
+            query_pdb_path=pred_pdb,
+            query_ligand_sdf_path=pred_sdf,
+            apo_ref_pdb_path=apo_ref_pdb,
+            apo_ref_ligand_sdf_path=apo_ref_sdf,
+            holo_ref_pdb_path=holo_ref_pdb,
+            holo_ref_ligand_sdf_path=holo_ref_sdf,
+            output_dir=output_dir,
+            pocket_cutoff=pocket_cutoff,
+            logger=logger,
+            return_exceptions=True,
+        )
+
+        # Save metrics and failures
+        metrics_df.to_csv(get_conformer_metrics_path(str(conf_folder)), index=False)
+        failures_df.to_csv(get_conformer_failure_path(str(conf_folder)), index=False)
+
+        results.append((metrics_df, failures_df))
+
+    return results
+
+
+def _run_confbench_benchmark(
+    dataset_csv: str,
+    predictions_folder: str,
+    structures_folder: str,
+    linkage_ids: list[str] | None = None,
+    num_conf: int | None = None,
+    conf_idx: int | str | None = None,
+    score_top_ranked: bool = False,
+    pocket_cutoff: float = DEFAULT_POCKET_CUTOFF,
+    use_cache: bool = False,
+) -> Path:
+    """Main ConfBench benchmarking loop."""
+    logger = LOGGER
+
+    # Load dataset
+    dataset_df = load_confbench_dataset(dataset_csv)
+
+    if linkage_ids is not None:
+        dataset_df = dataset_df[dataset_df["linkage_id"].isin(linkage_ids)]
+
+    logger.info(f"Computing ConfBench metrics for {len(dataset_df)} linkages")
+
+    # Determine conformer IDs
+    if score_top_ranked:
+        if conf_idx is not None:
+            raise ValueError("Cannot specify conf_idx when scoring top ranked conformations.")
+        conf_ids = ["best_LG1"]
+    else:
+        if conf_idx is None:
+            if num_conf is None:
+                # Auto-detect number of conformers
+                sample_linkage_id = dataset_df.iloc[0]["linkage_id"]
+                num_conf = get_num_conformers(predictions_folder, [sample_linkage_id])
+            conf_ids = [f"conf_{i}" for i in range(num_conf)]
+        else:
+            if num_conf is not None:
+                raise ValueError("Cannot specify conf_idx when num_conf is provided.")
+            conf_ids = [f"conf_{conf_idx}"]
+
+    # Compute metrics for each linkage
+    metrics_per_conf: dict[int | str, list[pd.DataFrame]] = defaultdict(list)
+    failures_per_conf: dict[int | str, list[pd.DataFrame]] = defaultdict(list)
+
+    for i, (_, linkage_row) in enumerate(dataset_df.iterrows()):
+        linkage_id = linkage_row["linkage_id"]
+        logger.info(f"Processing linkage {linkage_id} ({i + 1}/{len(dataset_df)})")
+
+        this_results = compute_confbench_metrics_for_linkage(
+            linkage_row=linkage_row,
+            structures_folder=structures_folder,
+            predictions_folder=predictions_folder,
+            conf_names=conf_ids,
+            pocket_cutoff=pocket_cutoff,
+            use_cache=use_cache,
+            logger=logger,
+        )
+
+        for conf_idx, (metrics_df, failure_df) in zip(conf_ids, this_results):
+            metrics_per_conf[conf_idx].append(metrics_df)
+            failures_per_conf[conf_idx].append(failure_df)
+
+    # Aggregate and save results
+    metrics_dfs = {conf_idx: pd.concat(metrics_per_conf.get(conf_idx, [pd.DataFrame()])) for conf_idx in conf_ids}
+    failures_dfs = {conf_idx: pd.concat(failures_per_conf.get(conf_idx, [pd.DataFrame()])) for conf_idx in conf_ids}
+
+    metrics_folder = Path(predictions_folder) / "metrics"
+    metrics_folder.mkdir(exist_ok=True)
+
+    for conf_idx in conf_ids:
+        metrics_path = metrics_folder / f"{conf_idx}_metrics.csv"
+        failures_path = metrics_folder / f"{conf_idx}_failures.csv"
+
+        metrics_dfs[conf_idx].to_csv(metrics_path, index=False)
+        failures_dfs[conf_idx].to_csv(failures_path, index=False)
+
+        # Print summary
+        typer.echo(f"====== Summary of {conf_idx} ===========")
+        typer.echo(metrics_dfs[conf_idx].describe().T)
+        typer.echo("========================================")
+
+    return metrics_folder
+
+
+@app.command(name="confbench")
+def run_confbench_benchmark(
+    dataset_csv: str = typer.Option(..., "-d", "--dataset", help="Path to ConfBench dataset CSV."),
+    predictions_folder: str = typer.Option(..., "-p", "--predictions", help="Path to predictions folder."),
+    structures_folder: str = typer.Option(..., "-s", "--structures", help="Path to reference apo/holo structures."),
+    num_conf: Optional[int] = typer.Option(None, "-n", "--num-conf", help="Number of conformations to evaluate."),
+    conf_idx: Optional[int] = typer.Option(None, "-c", "--conf-idx", help="Conformer index to evaluate."),
+    score_top_ranked: bool = typer.Option(False, "--score-top-ranked", help="Score the top ranked conformations."),
+    use_cache: bool = typer.Option(False, "--use-cache", help="Use cached results if available."),
+) -> None:
+    """
+    Run ConfBench conformational change benchmark.
+
+    Dataset CSV format (from PLINDER linkages):
+    - query_pdb_id, query_protein_chain, query_ligand_chain, query_pdb_conf
+    - linked_pdb_id, linked_protein_chain, linked_ligand_chain, linked_pdb_conf
+    - pocket_fident, lddt, bb_lddt
+
+    Predictions folder structure (Posebusters-style):
+    predictions_folder/
+    ├── linkage_id/
+    │   ├── conf_0/
+    │   │   ├── prot.pdb
+    │   │   └── lig_0.sdf
+    │   ├── conf_1/
+    │   │   ├── prot.pdb
+    │   │   └── lig_0.sdf
+    │   └── best_LG1/  # top-ranked
+    │       ├── prot.pdb
+    │       └── lig_0.sdf
+
+    Structures folder:
+    structures_folder/
+    ├── {pdb_id}_chain{chain}_protein.pdb
+    └── {pdb_id}_chain{chain}_ligand.sdf
+    """
+    metrics_path = _run_confbench_benchmark(
+        dataset_csv=dataset_csv,
+        predictions_folder=predictions_folder,
+        structures_folder=structures_folder,
+        num_conf=num_conf,
+        conf_idx=conf_idx,
+        score_top_ranked=score_top_ranked,
+        use_cache=use_cache,
+    )
+    typer.echo(f"Metrics saved to {metrics_path}")
+
+
 @app.command(name="plot-stats")
 def plot_combined_stats_command(
     method_names: list[str] = typer.Option(["AF2-M 2.3", "NP3"], "--method-name", help="List of method names."),

@@ -56,3 +56,11 @@ class LigandUnboundError(Exception):
             f"LigandUnboundError: Ligand residue {self.ligand_residue_name} is not bound to any polymer chain "
             f"within pocket cutoff of {self.pocket_cutoff} angstroms."
         )
+
+
+class ConfBenchError(Exception):
+    def __init__(self, message):
+        self.message = message
+
+    def __str__(self):
+        return f"ConfBenchError: {self.message}"
